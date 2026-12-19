@@ -1,6 +1,7 @@
 
 from fastapi import FastAPI, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
+from typing import Literal
 from sqlalchemy.orm import Session
 from groq import Groq
 from dotenv import load_dotenv
@@ -53,11 +54,18 @@ class IncidentRequest(BaseModel):
     incident_type: str = Field(min_length=3, max_length=100)
     location: str = Field(min_length=3, max_length=300)
     description: str = Field(min_length=10, max_length=1000)
-    severity: str
 
-    @field_validator("incident_type", "location", "description", mode="before")
+    severity: Literal["Low", "Medium", "High", "Critical"]
+
+    @field_validator(
+        "incident_type",
+        "location",
+        "description",
+        mode="before"
+    )
     @classmethod
     def validate_text(cls, value):
+
         if not isinstance(value, str):
             raise ValueError("Value must be text")
 
@@ -71,6 +79,7 @@ class IncidentRequest(BaseModel):
     @field_validator("severity", mode="before")
     @classmethod
     def validate_severity(cls, value):
+
         if not isinstance(value, str):
             raise ValueError("Severity must be text")
 
@@ -91,6 +100,7 @@ class LocationRequest(BaseModel):
     @field_validator("address", mode="before")
     @classmethod
     def validate_address(cls, value):
+
         if not isinstance(value, str):
             raise ValueError("Address must be text")
 
@@ -118,11 +128,12 @@ def home():
 def geocode_location(request: LocationRequest):
 
     geolocator = Nominatim(
-        user_agent="RoadRescueAI/1.0 (road incident location service)",
+        user_agent="RoadRescueAI/1.0",
         timeout=10
     )
 
     try:
+
         result = geolocator.geocode(request.address)
 
         if result is None:
@@ -140,6 +151,7 @@ def geocode_location(request: LocationRequest):
         }
 
     except (GeocoderTimedOut, GeocoderUnavailable):
+
         raise HTTPException(
             status_code=503,
             detail="Location service is temporarily unavailable."
@@ -254,8 +266,8 @@ Keep the response short and structured.
                 "General Safety Guidance:\n"
                 "- Move to a safe location away from traffic.\n"
                 "- Do not approach accident vehicles or road hazards.\n"
-                "- Inform a trusted adult or contact emergency "
-                "responders through official channels when needed.\n"
+                "- Contact emergency responders through official "
+                "channels when needed.\n"
                 "- Follow instructions from emergency responders.\n\n"
                 "Suggested Urgency Level: Unclassified"
             )
