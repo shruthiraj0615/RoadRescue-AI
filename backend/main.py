@@ -1,16 +1,20 @@
 
 from fastapi import FastAPI, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from groq import Groq
 from dotenv import load_dotenv
 from pathlib import Path
+from geopy.geocoders import Nominatim
+from geopy.exc import GeocoderTimedOut, GeocoderUnavailable
 import os
 import uuid
+import re
 from datetime import datetime
 
 from database import engine, Base, SessionLocal
 from models import IncidentDB
+
 
 # Load environment variables
 load_dotenv(Path(__file__).resolve().parent / ".env")
@@ -23,6 +27,8 @@ Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="RoadRescue AI")
 
+ALLOWED_URGENCY = ["Low", "Medium", "High", "Critical"]
+
 
 # Database connection
 def get_db():
@@ -33,12 +39,16 @@ def get_db():
         db.close()
 
 
-# Incident request model
+# Request models
 class IncidentRequest(BaseModel):
     incident_type: str
     location: str
     description: str
     severity: str
+
+
+class LocationRequest(BaseModel):
+    address: str = Field(min_length=3, max_length=300)
 
 
 # Home endpoint
@@ -48,6 +58,57 @@ def home():
         "message": "Welcome to RoadRescue AI",
         "status": "Backend Running Successfully"
     }
+
+
+# Location geocoding endpoint
+@app.post("/location/geocode")
+def geocode_location(request: LocationRequest):
+
+    geolocator = Nominatim(
+        user_agent="RoadRescueAI/1.0 (road incident location service)",
+        timeout=10
+    )
+
+    try:
+        result = geolocator.geocode(request.address)
+
+        if result is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Location not found. Please enter a valid address."
+            )
+
+        return {
+            "message": "Location coordinates retrieved successfully",
+            "input_address": request.address,
+            "formatted_address": result.address,
+            "latitude": result.latitude,
+            "longitude": result.longitude
+        }
+
+    except (GeocoderTimedOut, GeocoderUnavailable):
+        raise HTTPException(
+            status_code=503,
+            detail="Location service is temporarily unavailable."
+        )
+
+
+# Validate AI urgency level
+def validate_urgency(ai_text, reported_severity):
+
+    match = re.search(
+        r"Suggested Urgency Level\s*[:\-*]*\s*(Low|Medium|High|Critical)\b",
+        ai_text,
+        re.IGNORECASE
+    )
+
+    if match:
+        return match.group(1).capitalize()
+
+    if reported_severity.capitalize() in ALLOWED_URGENCY:
+        return reported_severity.capitalize()
+
+    return "Unclassified"
 
 
 # AI incident analysis
@@ -62,35 +123,143 @@ def analyze_incident(incident):
     prompt = f"""
 You are RoadRescue AI, an AI assistant for road incident reporting.
 
-Analyze this incident:
+Analyze this incident using only the provided information.
 
 Incident Type: {incident.incident_type}
 Location: {incident.location}
 Description: {incident.description}
 Reported Severity: {incident.severity}
 
-Provide:
-1. Incident Summary
-2. Suggested Urgency Level (Low, Medium, High, Critical)
-3. Immediate Safety Recommendations
-4. Relevant Emergency Services
-5. Prevention Recommendations
+Return these sections:
 
-Keep the response clear and structured.
-Do not claim emergency services have been contacted.
-Your assessment is guidance, not a substitute for emergency responders.
+1. Incident Summary
+2. Suggested Urgency Level: Choose exactly ONE:
+   Low, Medium, High, Critical
+3. General Safety Recommendations
+4. Prevention Recommendations
+
+STRICT SAFETY RULES:
+
+- Never invent facts, injuries, casualties, or damage.
+- Never generate emergency phone numbers.
+- Never invent hospitals, police stations, or addresses.
+- Never claim emergency services have been contacted.
+- Do not instruct untrained people to approach accident vehicles.
+- Do not instruct people to place warning triangles or objects
+  on or near roads.
+- Do not instruct people to control traffic or handle hazards.
+- Recommend moving to a safe location away from traffic.
+- Recommend contacting emergency responders through official
+  channels when needed.
+- Do not exaggerate the reported severity.
+- Urgency is only an AI-generated suggestion.
+
+Keep the response short and structured.
 """
 
     try:
         response = client.chat.completions.create(
             model="openai/gpt-oss-120b",
             messages=[
-                {"role": "user", "content": prompt}
+                {
+                    "role": "user",
+                    "content": prompt
+                }
             ],
-            max_completion_tokens=1000
+            max_completion_tokens=800
         )
 
-        return response.choices[0].message.content
+        ai_text = response.choices[0].message.content
+
+        if not ai_text:
+            raise ValueError("Empty AI response")
+
+        # Safety validation
+        unsafe_phrases = [
+            "place a reflective warning triangle",
+            "place a warning triangle",
+            "direct traffic",
+            "control traffic",
+            "move the damaged vehicle",
+            "approach the accident vehicle",
+            "handle fuel spills"
+        ]
+
+        if any(
+            phrase in ai_text.lower()
+            for phrase in unsafe_phrases
+        ):
+            return (
+                "AI analysis contained unsafe recommendations "
+                "and was not displayed.\n\n"
+                "General Safety Guidance:\n"
+                "- Move to a safe location away from traffic.\n"
+                "- Do not approach accident vehicles or road hazards.\n"
+                "- Inform a trusted adult or contact emergency "
+                "responders through official channels when needed.\n"
+                "- Follow instructions from emergency responders.\n\n"
+                "Suggested Urgency Level: Unclassified"
+            )
+
+        # Validate urgency
+        urgency = validate_urgency(
+            ai_text,
+            incident.severity
+        )
+
+        # Remove all existing urgency heading lines
+        ai_text = re.sub(
+            r"(?im)^\s*(?:\*\*)?\s*(?:2\.\s*)?Suggested Urgency Level.*$",
+            "",
+            ai_text
+        )
+
+        # Remove standalone duplicate urgency values
+        ai_text = re.sub(
+            r"(?im)^\s*(?:Low|Medium|High|Critical)\s*$",
+            "",
+            ai_text
+        )
+
+        # Remove Indian emergency phone numbers
+        ai_text = re.sub(
+            r"\s*\([^)]*\b(?:112|100|101|102|108)\b[^)]*\)",
+            "",
+            ai_text
+        )
+
+        ai_text = re.sub(
+            r"\b(?:112|100|101|102|108)\b",
+            "official emergency channels",
+            ai_text
+        )
+
+        # Clean extra blank lines
+        ai_text = re.sub(r"\n{3,}", "\n\n", ai_text).strip()
+
+        # Add exactly one urgency heading
+        urgency_section = f"2. Suggested Urgency Level: {urgency}"
+
+        safety_heading = re.search(
+            r"(?im)^\s*(?:\*\*)?3\.\s*General Safety Recommendations",
+            ai_text
+        )
+
+        if safety_heading:
+            ai_text = (
+                ai_text[:safety_heading.start()].rstrip()
+                + "\n\n"
+                + urgency_section
+                + "\n\n"
+                + ai_text[safety_heading.start():].lstrip()
+            )
+        else:
+            ai_text += "\n\n" + urgency_section
+
+        return ai_text
+
+    except HTTPException:
+        raise
 
     except Exception as error:
         print("GROQ ERROR:", repr(error))
@@ -110,12 +279,8 @@ def report_incident(
 
     incident_uuid = str(uuid.uuid4())
 
-    # Generate AI analysis
     ai_analysis = analyze_incident(incident)
 
-    # Save incident
-    # Integer ID is automatically generated by SQLite.
-    # UUID is stored in incident_id.
     new_incident = IncidentDB(
         incident_id=incident_uuid,
         incident_type=incident.incident_type,
