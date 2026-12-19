@@ -1,6 +1,6 @@
 
 from fastapi import FastAPI, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 from groq import Groq
 from dotenv import load_dotenv
@@ -22,10 +22,18 @@ load_dotenv(Path(__file__).resolve().parent / ".env")
 api_key = os.getenv("GROQ_API_KEY")
 client = Groq(api_key=api_key) if api_key else None
 
+
 # Create database tables
 Base.metadata.create_all(bind=engine)
 
-app = FastAPI(title="RoadRescue AI")
+
+# Initialize FastAPI
+app = FastAPI(
+    title="RoadRescue AI",
+    description="AI-powered Road Incident Reporting and Analysis System",
+    version="1.0.0"
+)
+
 
 ALLOWED_URGENCY = ["Low", "Medium", "High", "Critical"]
 
@@ -41,22 +49,67 @@ def get_db():
 
 # Request models
 class IncidentRequest(BaseModel):
-    incident_type: str
-    location: str
-    description: str
+
+    incident_type: str = Field(min_length=3, max_length=100)
+    location: str = Field(min_length=3, max_length=300)
+    description: str = Field(min_length=10, max_length=1000)
     severity: str
+
+    @field_validator("incident_type", "location", "description", mode="before")
+    @classmethod
+    def validate_text(cls, value):
+        if not isinstance(value, str):
+            raise ValueError("Value must be text")
+
+        value = value.strip()
+
+        if not value:
+            raise ValueError("This field cannot be empty")
+
+        return value
+
+    @field_validator("severity", mode="before")
+    @classmethod
+    def validate_severity(cls, value):
+        if not isinstance(value, str):
+            raise ValueError("Severity must be text")
+
+        value = value.strip().capitalize()
+
+        if value not in ALLOWED_URGENCY:
+            raise ValueError(
+                "Severity must be Low, Medium, High, or Critical"
+            )
+
+        return value
 
 
 class LocationRequest(BaseModel):
+
     address: str = Field(min_length=3, max_length=300)
+
+    @field_validator("address", mode="before")
+    @classmethod
+    def validate_address(cls, value):
+        if not isinstance(value, str):
+            raise ValueError("Address must be text")
+
+        value = value.strip()
+
+        if not value:
+            raise ValueError("Address cannot be empty")
+
+        return value
 
 
 # Home endpoint
 @app.get("/")
 def home():
+
     return {
         "message": "Welcome to RoadRescue AI",
-        "status": "Backend Running Successfully"
+        "status": "Backend Running Successfully",
+        "version": "1.0.0"
     }
 
 
@@ -105,8 +158,8 @@ def validate_urgency(ai_text, reported_severity):
     if match:
         return match.group(1).capitalize()
 
-    if reported_severity.capitalize() in ALLOWED_URGENCY:
-        return reported_severity.capitalize()
+    if reported_severity in ALLOWED_URGENCY:
+        return reported_severity
 
     return "Unclassified"
 
@@ -133,9 +186,13 @@ Reported Severity: {incident.severity}
 Return these sections:
 
 1. Incident Summary
-2. Suggested Urgency Level: Choose exactly ONE:
-   Low, Medium, High, Critical
+
+2. Suggested Urgency Level:
+Choose exactly ONE:
+Low, Medium, High, Critical
+
 3. General Safety Recommendations
+
 4. Prevention Recommendations
 
 STRICT SAFETY RULES:
@@ -158,6 +215,7 @@ Keep the response short and structured.
 """
 
     try:
+
         response = client.chat.completions.create(
             model="openai/gpt-oss-120b",
             messages=[
@@ -189,6 +247,7 @@ Keep the response short and structured.
             phrase in ai_text.lower()
             for phrase in unsafe_phrases
         ):
+
             return (
                 "AI analysis contained unsafe recommendations "
                 "and was not displayed.\n\n"
@@ -207,7 +266,7 @@ Keep the response short and structured.
             incident.severity
         )
 
-        # Remove all existing urgency heading lines
+        # Remove existing urgency heading
         ai_text = re.sub(
             r"(?im)^\s*(?:\*\*)?\s*(?:2\.\s*)?Suggested Urgency Level.*$",
             "",
@@ -235,10 +294,16 @@ Keep the response short and structured.
         )
 
         # Clean extra blank lines
-        ai_text = re.sub(r"\n{3,}", "\n\n", ai_text).strip()
+        ai_text = re.sub(
+            r"\n{3,}",
+            "\n\n",
+            ai_text
+        ).strip()
 
-        # Add exactly one urgency heading
-        urgency_section = f"2. Suggested Urgency Level: {urgency}"
+        # Add one urgency heading
+        urgency_section = (
+            f"2. Suggested Urgency Level: {urgency}"
+        )
 
         safety_heading = re.search(
             r"(?im)^\s*(?:\*\*)?3\.\s*General Safety Recommendations",
@@ -246,6 +311,7 @@ Keep the response short and structured.
         )
 
         if safety_heading:
+
             ai_text = (
                 ai_text[:safety_heading.start()].rstrip()
                 + "\n\n"
@@ -253,7 +319,9 @@ Keep the response short and structured.
                 + "\n\n"
                 + ai_text[safety_heading.start():].lstrip()
             )
+
         else:
+
             ai_text += "\n\n" + urgency_section
 
         return ai_text
@@ -262,6 +330,7 @@ Keep the response short and structured.
         raise
 
     except Exception as error:
+
         print("GROQ ERROR:", repr(error))
 
         raise HTTPException(
@@ -279,8 +348,10 @@ def report_incident(
 
     incident_uuid = str(uuid.uuid4())
 
+    # Generate AI analysis
     ai_analysis = analyze_incident(incident)
 
+    # Create database record
     new_incident = IncidentDB(
         incident_id=incident_uuid,
         incident_type=incident.incident_type,
@@ -293,12 +364,15 @@ def report_incident(
     )
 
     try:
+
         db.add(new_incident)
         db.commit()
         db.refresh(new_incident)
 
     except Exception as error:
+
         db.rollback()
+
         print("DATABASE ERROR:", repr(error))
 
         raise HTTPException(
@@ -318,7 +392,11 @@ def report_incident(
 @app.get("/incidents")
 def get_incidents(db: Session = Depends(get_db)):
 
-    incidents = db.query(IncidentDB).all()
+    incidents = (
+        db.query(IncidentDB)
+        .order_by(IncidentDB.id.desc())
+        .all()
+    )
 
     return {
         "total_incidents": len(incidents),
@@ -353,6 +431,7 @@ def get_incident(
     )
 
     if not incident:
+
         raise HTTPException(
             status_code=404,
             detail="Incident not found"
