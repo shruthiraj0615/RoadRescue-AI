@@ -7,7 +7,7 @@ from groq import Groq
 from dotenv import load_dotenv
 from pathlib import Path
 from geopy.geocoders import Nominatim
-from geopy.exc import GeocoderTimedOut, GeocoderUnavailable
+from geopy.exc import GeocoderTimedOut, GeocoderUnavailable, GeocoderServiceError
 
 import os
 import uuid
@@ -157,12 +157,11 @@ def home():
 def geocode_location(request: LocationRequest):
 
     geolocator = Nominatim(
-        user_agent="RoadRescueAI/1.0",
+        user_agent="RoadRescueAI/1.0 (RoadRescue AI incident location lookup)",
         timeout=10
     )
 
     try:
-
         result = geolocator.geocode(request.address)
 
         if result is None:
@@ -179,11 +178,14 @@ def geocode_location(request: LocationRequest):
             "longitude": result.longitude
         }
 
-    except (GeocoderTimedOut, GeocoderUnavailable):
+    except HTTPException:
+        raise
 
+    except (GeocoderTimedOut, GeocoderUnavailable, GeocoderServiceError) as error:
+        print("GEOCODING ERROR:", repr(error))
         raise HTTPException(
             status_code=503,
-            detail="Location service is temporarily unavailable."
+            detail="Location service is temporarily unavailable. Please try again later."
         )
 
 
