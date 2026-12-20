@@ -6,13 +6,16 @@ from sqlalchemy.orm import Session
 from groq import Groq
 from dotenv import load_dotenv
 from pathlib import Path
-from geopy.geocoders import Nominatim
-from geopy.exc import GeocoderTimedOut, GeocoderUnavailable, GeocoderServiceError
 
 import os
 import uuid
 import re
+import json
+
 from datetime import datetime
+from urllib.parse import urlencode
+from urllib.request import urlopen
+from urllib.error import URLError, HTTPError
 
 from database import engine, Base, SessionLocal
 from models import IncidentDB, EmergencyAlertDB
@@ -152,37 +155,63 @@ def home():
     }
 
 
-# Location Geocoding Endpoint
+# Location Geocoding Endpoint - LocationIQ
 @app.post("/location/geocode")
 def geocode_location(request: LocationRequest):
 
-    geolocator = Nominatim(
-        user_agent="RoadRescueAI/1.0 (RoadRescue AI incident location lookup)",
-        timeout=10
-    )
+    locationiq_key = os.getenv("LOCATIONIQ_API_KEY")
+
+    if not locationiq_key:
+        raise HTTPException(
+            status_code=503,
+            detail="Location service API key is not configured."
+        )
+
+    params = urlencode({
+        "key": locationiq_key,
+        "q": request.address,
+        "format": "json"
+    })
+
+    url = f"https://us1.locationiq.com/v1/search?{params}"
 
     try:
-        result = geolocator.geocode(request.address)
 
-        if result is None:
+        with urlopen(url, timeout=15) as response:
+            data = json.loads(response.read().decode("utf-8"))
+
+        if not data:
             raise HTTPException(
                 status_code=404,
                 detail="Location not found. Please enter a valid address."
             )
 
+        result = data[0]
+
         return {
             "message": "Location coordinates retrieved successfully",
             "input_address": request.address,
-            "formatted_address": result.address,
-            "latitude": result.latitude,
-            "longitude": result.longitude
+            "formatted_address": result["display_name"],
+            "latitude": float(result["lat"]),
+            "longitude": float(result["lon"])
         }
 
     except HTTPException:
         raise
 
-    except (GeocoderTimedOut, GeocoderUnavailable, GeocoderServiceError) as error:
-        print("GEOCODING ERROR:", repr(error))
+    except HTTPError as error:
+
+        print("LOCATIONIQ HTTP ERROR:", error.code)
+
+        raise HTTPException(
+            status_code=503,
+            detail="Location service request failed. Please check the API configuration."
+        )
+
+    except (URLError, TimeoutError, ValueError, KeyError) as error:
+
+        print("LOCATIONIQ ERROR:", repr(error))
+
         raise HTTPException(
             status_code=503,
             detail="Location service is temporarily unavailable. Please try again later."
@@ -491,7 +520,6 @@ def create_emergency_alert(
     db: Session = Depends(get_db)
 ):
 
-    # Check whether the incident exists
     incident = (
         db.query(IncidentDB)
         .filter(IncidentDB.incident_id == request.incident_id)
@@ -538,6 +566,9 @@ def create_emergency_alert(
         "status": new_alert.status,
         "created_at": new_alert.created_at
     }
+
+
+# Get All Emergency Alerts
 @app.get("/emergency-alerts")
 def get_emergency_alerts(db: Session = Depends(get_db)):
 
@@ -561,6 +592,9 @@ def get_emergency_alerts(db: Session = Depends(get_db)):
             for alert in alerts
         ]
     }
+
+
+# Emergency Alert Status Request
 class AlertStatusRequest(BaseModel):
 
     status: Literal["Pending", "Acknowledged", "Resolved"]
@@ -589,11 +623,14 @@ def update_emergency_alert_status(
     alert.status = request.status
 
     try:
+
         db.commit()
         db.refresh(alert)
 
     except Exception as error:
+
         db.rollback()
+
         print("ALERT STATUS UPDATE ERROR:", repr(error))
 
         raise HTTPException(
@@ -608,6 +645,8 @@ def update_emergency_alert_status(
         "status": alert.status,
         "created_at": alert.created_at
     }
+
+
 # Dashboard Statistics API
 @app.get("/dashboard/stats")
 def get_dashboard_stats(db: Session = Depends(get_db)):
@@ -642,6 +681,8 @@ def get_dashboard_stats(db: Session = Depends(get_db)):
         "incidents_by_severity": severity_counts,
         "alerts_by_status": alert_status_counts
     }
+
+
 # Incident Status Request Model
 class IncidentStatusRequest(BaseModel):
 
@@ -671,11 +712,14 @@ def update_incident_status(
     incident.status = request.status
 
     try:
+
         db.commit()
         db.refresh(incident)
 
     except Exception as error:
+
         db.rollback()
+
         print("INCIDENT STATUS UPDATE ERROR:", repr(error))
 
         raise HTTPException(
@@ -688,6 +732,8 @@ def update_incident_status(
         "incident_id": incident.incident_id,
         "status": incident.status
     }
+
+
 # Filter Incidents By Severity
 @app.get("/incidents/filter/{severity}")
 def filter_incidents_by_severity(
@@ -719,6 +765,8 @@ def filter_incidents_by_severity(
             for item in incidents
         ]
     }
+
+
 # Filter Incidents By Status
 @app.get("/incidents/status/{status}")
 def filter_incidents_by_status(
