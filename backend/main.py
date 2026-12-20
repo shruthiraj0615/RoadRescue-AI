@@ -8,13 +8,14 @@ from dotenv import load_dotenv
 from pathlib import Path
 from geopy.geocoders import Nominatim
 from geopy.exc import GeocoderTimedOut, GeocoderUnavailable
+
 import os
 import uuid
 import re
 from datetime import datetime
 
 from database import engine, Base, SessionLocal
-from models import IncidentDB
+from models import IncidentDB, EmergencyAlertDB
 
 
 # Load environment variables
@@ -48,7 +49,7 @@ def get_db():
         db.close()
 
 
-# Request models
+# Incident Request Model
 class IncidentRequest(BaseModel):
 
     incident_type: str = Field(min_length=3, max_length=100)
@@ -93,6 +94,7 @@ class IncidentRequest(BaseModel):
         return value
 
 
+# Location Request Model
 class LocationRequest(BaseModel):
 
     address: str = Field(min_length=3, max_length=300)
@@ -112,6 +114,33 @@ class LocationRequest(BaseModel):
         return value
 
 
+# Emergency Alert Request Model
+class EmergencyAlertRequest(BaseModel):
+
+    incident_id: str = Field(min_length=1)
+    contact: str = Field(min_length=5, max_length=20)
+    message: str = Field(min_length=5, max_length=1000)
+
+    @field_validator(
+        "incident_id",
+        "contact",
+        "message",
+        mode="before"
+    )
+    @classmethod
+    def validate_alert_fields(cls, value):
+
+        if not isinstance(value, str):
+            raise ValueError("Value must be text")
+
+        value = value.strip()
+
+        if not value:
+            raise ValueError("This field cannot be empty")
+
+        return value
+
+
 # Home endpoint
 @app.get("/")
 def home():
@@ -123,7 +152,7 @@ def home():
     }
 
 
-# Location geocoding endpoint
+# Location Geocoding Endpoint
 @app.post("/location/geocode")
 def geocode_location(request: LocationRequest):
 
@@ -158,7 +187,7 @@ def geocode_location(request: LocationRequest):
         )
 
 
-# Validate AI urgency level
+# Validate AI Urgency Level
 def validate_urgency(ai_text, reported_severity):
 
     match = re.search(
@@ -176,7 +205,7 @@ def validate_urgency(ai_text, reported_severity):
     return "Unclassified"
 
 
-# AI incident analysis
+# AI Incident Analysis
 def analyze_incident(incident):
 
     if client is None:
@@ -244,7 +273,6 @@ Keep the response short and structured.
         if not ai_text:
             raise ValueError("Empty AI response")
 
-        # Safety validation
         unsafe_phrases = [
             "place a reflective warning triangle",
             "place a warning triangle",
@@ -272,27 +300,23 @@ Keep the response short and structured.
                 "Suggested Urgency Level: Unclassified"
             )
 
-        # Validate urgency
         urgency = validate_urgency(
             ai_text,
             incident.severity
         )
 
-        # Remove existing urgency heading
         ai_text = re.sub(
             r"(?im)^\s*(?:\*\*)?\s*(?:2\.\s*)?Suggested Urgency Level.*$",
             "",
             ai_text
         )
 
-        # Remove standalone duplicate urgency values
         ai_text = re.sub(
             r"(?im)^\s*(?:Low|Medium|High|Critical)\s*$",
             "",
             ai_text
         )
 
-        # Remove Indian emergency phone numbers
         ai_text = re.sub(
             r"\s*\([^)]*\b(?:112|100|101|102|108)\b[^)]*\)",
             "",
@@ -305,14 +329,12 @@ Keep the response short and structured.
             ai_text
         )
 
-        # Clean extra blank lines
         ai_text = re.sub(
             r"\n{3,}",
             "\n\n",
             ai_text
         ).strip()
 
-        # Add one urgency heading
         urgency_section = (
             f"2. Suggested Urgency Level: {urgency}"
         )
@@ -351,7 +373,7 @@ Keep the response short and structured.
         )
 
 
-# Report incident endpoint
+# Report Incident Endpoint
 @app.post("/report-incident")
 def report_incident(
     incident: IncidentRequest,
@@ -360,10 +382,8 @@ def report_incident(
 
     incident_uuid = str(uuid.uuid4())
 
-    # Generate AI analysis
     ai_analysis = analyze_incident(incident)
 
-    # Create database record
     new_incident = IncidentDB(
         incident_id=incident_uuid,
         incident_type=incident.incident_type,
@@ -400,7 +420,7 @@ def report_incident(
     }
 
 
-# Get all incidents
+# Get All Incidents
 @app.get("/incidents")
 def get_incidents(db: Session = Depends(get_db)):
 
@@ -429,7 +449,7 @@ def get_incidents(db: Session = Depends(get_db)):
     }
 
 
-# Get incident by UUID
+# Get Incident By UUID
 @app.get("/incidents/{incident_id}")
 def get_incident(
     incident_id: str,
@@ -459,4 +479,271 @@ def get_incident(
         "reported_at": incident.reported_at,
         "status": incident.status,
         "analysis": incident.analysis
+    }
+
+
+# Create Emergency Alert
+@app.post("/emergency-alert")
+def create_emergency_alert(
+    request: EmergencyAlertRequest,
+    db: Session = Depends(get_db)
+):
+
+    # Check whether the incident exists
+    incident = (
+        db.query(IncidentDB)
+        .filter(IncidentDB.incident_id == request.incident_id)
+        .first()
+    )
+
+    if not incident:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Incident not found"
+        )
+
+    new_alert = EmergencyAlertDB(
+        alert_id=str(uuid.uuid4()),
+        incident_id=request.incident_id,
+        contact=request.contact,
+        message=request.message,
+        status="Pending",
+        created_at=datetime.now().isoformat()
+    )
+
+    try:
+
+        db.add(new_alert)
+        db.commit()
+        db.refresh(new_alert)
+
+    except Exception as error:
+
+        db.rollback()
+
+        print("EMERGENCY ALERT ERROR:", repr(error))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to save emergency alert."
+        )
+
+    return {
+        "message": "Emergency alert recorded successfully",
+        "alert_id": new_alert.alert_id,
+        "incident_id": new_alert.incident_id,
+        "status": new_alert.status,
+        "created_at": new_alert.created_at
+    }
+@app.get("/emergency-alerts")
+def get_emergency_alerts(db: Session = Depends(get_db)):
+
+    alerts = (
+        db.query(EmergencyAlertDB)
+        .order_by(EmergencyAlertDB.id.desc())
+        .all()
+    )
+
+    return {
+        "total_alerts": len(alerts),
+        "alerts": [
+            {
+                "alert_id": alert.alert_id,
+                "incident_id": alert.incident_id,
+                "contact": alert.contact,
+                "message": alert.message,
+                "status": alert.status,
+                "created_at": alert.created_at
+            }
+            for alert in alerts
+        ]
+    }
+class AlertStatusRequest(BaseModel):
+
+    status: Literal["Pending", "Acknowledged", "Resolved"]
+
+
+# Update Emergency Alert Status
+@app.put("/emergency-alerts/{alert_id}/status")
+def update_emergency_alert_status(
+    alert_id: str,
+    request: AlertStatusRequest,
+    db: Session = Depends(get_db)
+):
+
+    alert = (
+        db.query(EmergencyAlertDB)
+        .filter(EmergencyAlertDB.alert_id == alert_id)
+        .first()
+    )
+
+    if not alert:
+        raise HTTPException(
+            status_code=404,
+            detail="Emergency alert not found"
+        )
+
+    alert.status = request.status
+
+    try:
+        db.commit()
+        db.refresh(alert)
+
+    except Exception as error:
+        db.rollback()
+        print("ALERT STATUS UPDATE ERROR:", repr(error))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to update emergency alert status."
+        )
+
+    return {
+        "message": "Emergency alert status updated successfully",
+        "alert_id": alert.alert_id,
+        "incident_id": alert.incident_id,
+        "status": alert.status,
+        "created_at": alert.created_at
+    }
+# Dashboard Statistics API
+@app.get("/dashboard/stats")
+def get_dashboard_stats(db: Session = Depends(get_db)):
+
+    incidents = db.query(IncidentDB).all()
+    alerts = db.query(EmergencyAlertDB).all()
+
+    severity_counts = {
+        "Low": 0,
+        "Medium": 0,
+        "High": 0,
+        "Critical": 0
+    }
+
+    for incident in incidents:
+        if incident.severity in severity_counts:
+            severity_counts[incident.severity] += 1
+
+    alert_status_counts = {
+        "Pending": 0,
+        "Acknowledged": 0,
+        "Resolved": 0
+    }
+
+    for alert in alerts:
+        if alert.status in alert_status_counts:
+            alert_status_counts[alert.status] += 1
+
+    return {
+        "total_incidents": len(incidents),
+        "total_emergency_alerts": len(alerts),
+        "incidents_by_severity": severity_counts,
+        "alerts_by_status": alert_status_counts
+    }
+# Incident Status Request Model
+class IncidentStatusRequest(BaseModel):
+
+    status: Literal["Reported", "In Progress", "Resolved"]
+
+
+# Update Incident Status
+@app.put("/incidents/{incident_id}/status")
+def update_incident_status(
+    incident_id: str,
+    request: IncidentStatusRequest,
+    db: Session = Depends(get_db)
+):
+
+    incident = (
+        db.query(IncidentDB)
+        .filter(IncidentDB.incident_id == incident_id)
+        .first()
+    )
+
+    if not incident:
+        raise HTTPException(
+            status_code=404,
+            detail="Incident not found"
+        )
+
+    incident.status = request.status
+
+    try:
+        db.commit()
+        db.refresh(incident)
+
+    except Exception as error:
+        db.rollback()
+        print("INCIDENT STATUS UPDATE ERROR:", repr(error))
+
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to update incident status."
+        )
+
+    return {
+        "message": "Incident status updated successfully",
+        "incident_id": incident.incident_id,
+        "status": incident.status
+    }
+# Filter Incidents By Severity
+@app.get("/incidents/filter/{severity}")
+def filter_incidents_by_severity(
+    severity: Literal["Low", "Medium", "High", "Critical"],
+    db: Session = Depends(get_db)
+):
+
+    incidents = (
+        db.query(IncidentDB)
+        .filter(IncidentDB.severity == severity)
+        .order_by(IncidentDB.id.desc())
+        .all()
+    )
+
+    return {
+        "severity": severity,
+        "total_incidents": len(incidents),
+        "incidents": [
+            {
+                "database_id": item.id,
+                "incident_id": item.incident_id,
+                "incident_type": item.incident_type,
+                "location": item.location,
+                "description": item.description,
+                "severity": item.severity,
+                "reported_at": item.reported_at,
+                "status": item.status
+            }
+            for item in incidents
+        ]
+    }
+# Filter Incidents By Status
+@app.get("/incidents/status/{status}")
+def filter_incidents_by_status(
+    status: Literal["Reported", "In Progress", "Resolved"],
+    db: Session = Depends(get_db)
+):
+
+    incidents = (
+        db.query(IncidentDB)
+        .filter(IncidentDB.status == status)
+        .order_by(IncidentDB.id.desc())
+        .all()
+    )
+
+    return {
+        "status": status,
+        "total_incidents": len(incidents),
+        "incidents": [
+            {
+                "database_id": item.id,
+                "incident_id": item.incident_id,
+                "incident_type": item.incident_type,
+                "location": item.location,
+                "severity": item.severity,
+                "reported_at": item.reported_at,
+                "status": item.status
+            }
+            for item in incidents
+        ]
     }
