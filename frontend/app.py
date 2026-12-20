@@ -2,12 +2,14 @@
 import streamlit as st
 import requests
 import pandas as pd
+import pydeck as pdk
 
 # ==================================================
 # CONFIGURATION
 # ==================================================
 
 API_URL = "https://roadrescue-ai.onrender.com"
+OSRM_URL = "https://router.project-osrm.org"
 
 st.set_page_config(
     page_title="RoadRescue AI",
@@ -24,7 +26,7 @@ def api_get(endpoint):
     try:
         response = requests.get(
             f"{API_URL}{endpoint}",
-            timeout=30
+            timeout=60
         )
         response.raise_for_status()
         return response.json()
@@ -77,7 +79,6 @@ def api_put(endpoint, data):
 
 
 def get_incident_list(data):
-
     if isinstance(data, list):
         return data
 
@@ -88,7 +89,6 @@ def get_incident_list(data):
 
 
 def get_alert_list(data):
-
     if isinstance(data, list):
         return data
 
@@ -99,15 +99,10 @@ def get_alert_list(data):
 
 
 def get_coordinates(result):
-
     if not isinstance(result, dict):
         return None, None
 
-    latitude = result.get(
-        "latitude",
-        result.get("lat")
-    )
-
+    latitude = result.get("latitude", result.get("lat"))
     longitude = result.get(
         "longitude",
         result.get("lon", result.get("lng"))
@@ -124,15 +119,13 @@ def get_coordinates(result):
 
 
 # ==================================================
-# LOCATION NORMALIZATION
+# LOCATION HELPERS
 # ==================================================
 
 def normalize_location(location):
-
     location = str(location).strip()
 
     if "maisammaguda" in location.lower():
-
         return "Maisammaguda, Medchal, Telangana, India"
 
     if "telangana" not in location.lower():
@@ -142,6 +135,138 @@ def normalize_location(location):
         location += ", India"
 
     return location
+
+
+def geocode_location(address):
+    full_address = normalize_location(address)
+
+    result = api_post(
+        "/location/geocode",
+        {"address": full_address}
+    )
+
+    return get_coordinates(result)
+
+
+# ==================================================
+# ROUTE CALCULATION
+# ==================================================
+
+def calculate_route(start_lat, start_lon, end_lat, end_lon):
+
+    try:
+        url = (
+            f"{OSRM_URL}/route/v1/driving/"
+            f"{start_lon},{start_lat};{end_lon},{end_lat}"
+        )
+
+        response = requests.get(
+            url,
+            params={
+                "overview": "full",
+                "geometries": "geojson",
+                "steps": "false"
+            },
+            timeout=30
+        )
+
+        response.raise_for_status()
+
+        data = response.json()
+
+        if data.get("code") != "Ok" or not data.get("routes"):
+            st.error("No driving route found between these locations.")
+            return None
+
+        route = data["routes"][0]
+
+        return {
+            "coordinates": route["geometry"]["coordinates"],
+            "distance_km": route["distance"] / 1000,
+            "duration_min": route["duration"] / 60
+        }
+
+    except requests.RequestException as e:
+        st.error(f"Routing service error: {e}")
+        return None
+
+
+# ==================================================
+# ROUTE MAP
+# ==================================================
+
+def display_route_map(
+    route_coordinates,
+    start_lat,
+    start_lon,
+    end_lat,
+    end_lon
+):
+
+    route_data = [{
+        "path": route_coordinates
+    }]
+
+    incident_data = [{
+        "position": [start_lon, start_lat]
+    }]
+
+    hospital_data = [{
+        "position": [end_lon, end_lat]
+    }]
+
+    layers = [
+
+        pdk.Layer(
+            "PathLayer",
+            data=route_data,
+            get_path="path",
+            get_color=[0, 100, 255],
+            width_scale=10,
+            width_min_pixels=5,
+            pickable=True
+        ),
+
+        pdk.Layer(
+            "ScatterplotLayer",
+            data=incident_data,
+            get_position="position",
+            get_fill_color=[255, 0, 0],
+            get_radius=150,
+            radius_min_pixels=8,
+            pickable=True
+        ),
+
+        pdk.Layer(
+            "ScatterplotLayer",
+            data=hospital_data,
+            get_position="position",
+            get_fill_color=[0, 180, 0],
+            get_radius=150,
+            radius_min_pixels=8,
+            pickable=True
+        )
+    ]
+
+    view_state = pdk.ViewState(
+        latitude=(start_lat + end_lat) / 2,
+        longitude=(start_lon + end_lon) / 2,
+        zoom=11,
+        pitch=0
+    )
+
+    deck = pdk.Deck(
+        layers=layers,
+        initial_view_state=view_state,
+        tooltip={
+            "text": "RoadRescue AI Route"
+        }
+    )
+
+    st.pydeck_chart(
+        deck,
+        use_container_width=True
+    )
 
 
 # ==================================================
@@ -207,14 +332,10 @@ if page == "Dashboard":
             for i, (key, value) in enumerate(values[:4]):
 
                 if isinstance(value, dict):
-
                     display_value = " | ".join(
-                        f"{k}: {v}"
-                        for k, v in value.items()
+                        f"{k}: {v}" for k, v in value.items()
                     )
-
                 else:
-
                     display_value = value
 
                 columns[i].metric(
@@ -223,11 +344,9 @@ if page == "Dashboard":
                 )
 
         else:
-
             st.info("No dashboard statistics available.")
 
     else:
-
         st.warning("Could not load dashboard statistics.")
 
     st.markdown("---")
@@ -250,7 +369,6 @@ if page == "Dashboard":
         )
 
     else:
-
         st.info("No incidents available yet.")
 
     if st.button("🔄 Refresh Dashboard"):
@@ -402,11 +520,9 @@ elif page == "Incidents":
                     st.json(result)
 
             else:
-
                 st.warning("Enter an Incident ID.")
 
     else:
-
         st.info("No incident records found.")
 
 
@@ -565,16 +681,14 @@ elif page == "Emergency Alerts":
                     st.rerun()
 
         else:
-
             st.info("No valid alert IDs found.")
 
     elif alerts is not None:
-
         st.info("No emergency alerts found.")
 
 
 # ==================================================
-# MAP
+# MAP AND AMBULANCE ROUTE
 # ==================================================
 
 elif page == "Map":
@@ -582,8 +696,13 @@ elif page == "Map":
     st.header("🗺️ Road Incident Location Map")
 
     st.write(
-        "View reported incident locations on the map."
+        "View reported incident locations and calculate "
+        "estimated driving routes to hospitals."
     )
+
+    # ----------------------------------------------
+    # LOAD ALL INCIDENT LOCATIONS
+    # ----------------------------------------------
 
     if st.button("📍 Load All Incident Locations"):
 
@@ -603,22 +722,12 @@ elif page == "Map":
                 if not location:
                     continue
 
-                location = str(location).strip()
-
-                if not location:
-                    continue
-
                 full_address = normalize_location(location)
 
                 if full_address not in location_cache:
 
-                    geocode_result = api_post(
-                        "/location/geocode",
-                        {"address": full_address}
-                    )
-
-                    latitude, longitude = get_coordinates(
-                        geocode_result
+                    latitude, longitude = geocode_location(
+                        full_address
                     )
 
                     location_cache[full_address] = (
@@ -636,19 +745,11 @@ elif page == "Map":
                     })
 
                     map_details.append({
-                        "Incident ID": incident.get(
-                            "incident_id", "N/A"
-                        ),
-                        "Incident Type": incident.get(
-                            "incident_type", "N/A"
-                        ),
+                        "Incident ID": incident.get("incident_id", "N/A"),
+                        "Incident Type": incident.get("incident_type", "N/A"),
                         "Location": location,
-                        "Severity": incident.get(
-                            "severity", "N/A"
-                        ),
-                        "Status": incident.get(
-                            "status", "N/A"
-                        ),
+                        "Severity": incident.get("severity", "N/A"),
+                        "Status": incident.get("status", "N/A"),
                         "Latitude": latitude,
                         "Longitude": longitude
                     })
@@ -681,17 +782,13 @@ elif page == "Map":
         elif data is not None:
 
             if incidents:
-
-                st.warning(
-                    "No incident locations could be geocoded. "
-                    "Please check the address."
-                )
-
+                st.warning("No incident locations could be geocoded.")
             else:
+                st.info("No incidents available to display on the map.")
 
-                st.info(
-                    "No incidents available to display on the map."
-                )
+    # ----------------------------------------------
+    # FIND A SPECIFIC LOCATION
+    # ----------------------------------------------
 
     st.markdown("---")
 
@@ -706,51 +803,172 @@ elif page == "Map":
 
         if address.strip():
 
-            full_address = normalize_location(address)
-
             with st.spinner("Finding location..."):
 
-                result = api_post(
-                    "/location/geocode",
-                    {"address": full_address}
+                latitude, longitude = geocode_location(address)
+
+            if latitude is not None and longitude is not None:
+
+                st.success("Location found!")
+
+                st.write(
+                    f"Latitude: {latitude}, Longitude: {longitude}"
                 )
 
-            if result:
+                map_data = pd.DataFrame({
+                    "lat": [latitude],
+                    "lon": [longitude]
+                })
 
-                latitude, longitude = get_coordinates(result)
+                st.map(
+                    map_data,
+                    latitude="lat",
+                    longitude="lon"
+                )
 
-                if latitude is not None and longitude is not None:
-
-                    st.success("Location found!")
-
-                    st.json(result)
-
-                    map_data = pd.DataFrame({
-                        "lat": [latitude],
-                        "lon": [longitude]
-                    })
-
-                    st.map(
-                        map_data,
-                        latitude="lat",
-                        longitude="lon"
-                    )
-
-                else:
-
-                    st.warning(
-                        "Coordinates were not found in the API response."
-                    )
+            else:
+                st.warning("Could not find this location.")
 
         else:
-
             st.warning("Please enter a location.")
+
+    # ----------------------------------------------
+    # AMBULANCE ROUTE VISUALIZATION
+    # ----------------------------------------------
+
+    st.markdown("---")
+
+    st.header("🚑 Ambulance Route Visualization")
+
+    st.caption(
+        "Calculate an estimated driving route from an incident "
+        "location to a selected hospital."
+    )
+
+    incident_data = api_get("/incidents")
+    incident_list = get_incident_list(incident_data)
+
+    incident_options = {
+        incident.get("incident_id"): incident
+        for incident in incident_list
+        if incident.get("incident_id")
+    }
+
+    if incident_options:
+
+        selected_incident_id = st.selectbox(
+            "Select Reported Incident",
+            list(incident_options.keys()),
+            key="route_incident"
+        )
+
+        selected_incident = incident_options[selected_incident_id]
+
+        incident_location = selected_incident.get("location", "")
+
+        st.info(
+            f"Incident Location: {incident_location}"
+        )
+
+        hospital_address = st.text_input(
+            "Destination Hospital Address",
+            placeholder="Example: Government Hospital, Medchal, Telangana, India",
+            key="hospital_address"
+        )
+
+        if st.button("🚑 Calculate Ambulance Route"):
+
+            if not hospital_address.strip():
+
+                st.warning("Please enter the hospital address.")
+
+            else:
+
+                with st.spinner(
+                    "Finding locations and calculating route..."
+                ):
+
+                    start_lat, start_lon = geocode_location(
+                        incident_location
+                    )
+
+                    end_lat, end_lon = geocode_location(
+                        hospital_address
+                    )
+
+                    if (
+                        start_lat is not None
+                        and start_lon is not None
+                        and end_lat is not None
+                        and end_lon is not None
+                    ):
+
+                        route = calculate_route(
+                            start_lat,
+                            start_lon,
+                            end_lat,
+                            end_lon
+                        )
+
+                    else:
+                        route = None
+                        st.error(
+                            "Could not locate the incident or hospital. "
+                            "Check the addresses and try again."
+                        )
+
+                if route:
+
+                    st.success("Estimated driving route calculated!")
+
+                    col1, col2 = st.columns(2)
+
+                    col1.metric(
+                        "Estimated Distance",
+                        f"{route['distance_km']:.2f} km"
+                    )
+
+                    col2.metric(
+                        "Estimated Travel Time",
+                        f"{route['duration_min']:.0f} minutes"
+                    )
+
+                    st.subheader("🗺️ Route Map")
+
+                    display_route_map(
+                        route["coordinates"],
+                        start_lat,
+                        start_lon,
+                        end_lat,
+                        end_lon
+                    )
+
+                    st.markdown(
+                        "**Red marker:** Incident location"
+                    )
+
+                    st.markdown(
+                        "**Green marker:** Destination hospital"
+                    )
+
+                    st.markdown(
+                        "**Blue line:** Estimated driving route"
+                    )
+
+    else:
+
+        st.info(
+            "No incidents available. Report an incident first "
+            "to calculate a route."
+        )
 
     st.markdown("---")
 
     st.caption(
-        "RoadRescue AI Map | Incident geocoding and location visualization. "
-        "Ambulance route visualization is not yet integrated."
+        "RoadRescue AI | Incident geocoding and estimated "
+        "driving route visualization. "
+        "Routes use OSRM and do not provide live traffic, "
+        "ambulance dispatch, or real-time tracking."
     )
 
 
